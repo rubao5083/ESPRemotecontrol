@@ -51,7 +51,11 @@
 #define EXAMPLE_LCD_RGB_BUFFER_NUMS     (2)    ///< Use 2 buffers for normal operation
 #endif
 
-#define EXAMPLE_RGB_BOUNCE_BUFFER_SIZE  (EXAMPLE_LCD_H_RES * 10) ///< Size of bounce buffer for RGB data
+// Experimento: 20 linhas por bounce buffer em vez das 10 da Waveshare.
+// Pode reduzir a sensibilidade a atrasos no preenchimento, mas precisa de
+// teste em bancada e usa mais SRAM interna. O driver instalado ja habilita
+// CONFIG_LCD_RGB_RESTART_IN_VSYNC para recuperar a sincronizacao do DMA.
+#define EXAMPLE_RGB_BOUNCE_BUFFER_SIZE  (EXAMPLE_LCD_H_RES * 20) ///< Size of bounce buffer for RGB data
 
 /**
  * @brief GPIO Pins for RGB LCD Signals

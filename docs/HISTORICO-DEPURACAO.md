@@ -1,5 +1,108 @@
 # Histórico de depuração — gravação inicial e bugs encontrados (out/2026)
 
+## Investigação do glitch RGB — novembro/2026
+
+### 15/11: deslocamento horizontal momentâneo
+
+- O vídeo registrou a imagem duplicada e deslocada horizontalmente em dois
+  quadros consecutivos, retornando à mesma tela. O sintoma já ocorria antes
+  do patch de ressincronização EOF.
+- No diagnóstico opt-in, interrompido a pedido após cerca de 4 min 47 s,
+  foram observadas 15 amostras com 23 EOFs em vez dos 24 esperados e nenhum
+  realinhamento de `bounce_pos_px`; o maior tempo medido do handler de
+  VSYNC foi 766 µs. Alguns avisos visuais ocorreram próximos de divergências,
+  mas os horários enviados pelo chat não permitem correlação precisa. O
+  contador pode refletir a ordem das interrupções e o tempo do handler não
+  mede a latência do sinal físico.
+- Como mitigação de contenção de PSRAM, o painel só atualiza textos, cores e
+  ponteiro quando mudam. Antes, cada telemetria invalidava inclusive valores
+  idênticos; o LVGL 8 realoca texto e invalida o objeto em `lv_label_set_text`
+  mesmo quando o conteúdo é igual. O patch de ressincronização, PCLK de
+  16 MHz, porches e bounce buffers de 20 linhas permanecem inalterados.
+
+**Bancada pendente:** comparar o comportamento visual e os contadores nas
+mesmas condições, com coleta de no máximo sete minutos. A redução de
+atualizações desnecessárias não comprova a causa nem garante eliminar o
+glitch; avaliar também alimentação e conectores se ele persistir.
+
+### 13/11: imagem inteira sobe — patch de ressincronização EOF
+
+- O usuário confirmou deslocamento vertical de toda a montagem, com linhas
+  incorretas, não apenas movimento de números. A hipótese anterior de
+  alinhamento dos labels do Painel não explica esse sintoma.
+- A inspeção do `libesp_lcd.a` instalado confirmou que o handler EOF incrementa
+  `bb_eof_count` (offset `0x120`), mas o caminho de reinício em VSYNC não
+  zera esse campo. Isso corresponde ao defeito de
+  [espressif/esp-idf#19070](https://github.com/espressif/esp-idf/issues/19070):
+  um EOF perdido pode inverter permanentemente a escolha dos bounce buffers.
+- O [patch oficial](https://github.com/user-attachments/files/32234005/0001-fix-rgb_lcd-resync-bounce-buffer-index-when-restarti.patch)
+  move o reset do contador para fora do `#else` de
+  `CONFIG_LCD_RGB_RESTART_IN_VSYNC` e também o inicializa ao iniciar o DMA.
+  O autor do relato confirmou recuperação em até um quadro nos seus testes;
+  isso não substitui o teste desta placa.
+- O fonte publicado de IDF v5.5.5 também não contém esse patch; atualizar
+  indiscriminadamente o Arduino não comprova a correção.
+- Copiado o componente RGB e seus dois headers privados do IDF v5.5.2,
+  commit `30aaf64524299d3bde422ca9a2848090d1bc5d0f`, para
+  [src/lcd_main/rgb_driver/](../src/lcd_main/rgb_driver/), preservando a
+  licença Apache-2.0. Apenas o patch acima e uma guarda de versão foram
+  acrescentados ao fonte. Compila como objeto do firmware LCD, substituindo
+  o componente RGB do arquivo pré-compilado, sem editar a instalação global.
+- Fixado o pioarduino 55.03.37 somente no LCD para preservar esse ABI.
+  Mantidos PCLK de 16 MHz, porches 4/8/8, bounce buffers de 20 linhas, modo
+  direto LVGL, rotinas de UI, ESP-NOW e failsafe para comparação controlada.
+
+**Validação executada:** LCD e relés compilaram com sucesso. O mapa de link
+e o ELF do LCD confirmam o componente local; o ISR de VSYNC grava zero em
+`bb_eof_count` (`s32i` no offset `0x120`), assim como a inicialização do DMA.
+Gravado somente o LCD na COM13, com hash verificado e reset via RTS. A porta
+serial abriu após a gravação, mas não houve mensagens nos 12 segundos de
+observação; isso não comprova o boot nem o resultado visual.
+
+**Bancada pendente:** comparar todas as telas, pareamento e transições.
+Caso reste cintilação de um quadro, investigar a latência/PSRAM
+separadamente: este patch corrige a perda persistente de referência, não
+garante eliminar todo underrun.
+
+### Comparação inicial com o fabricante
+
+Comparação estática com o [exemplo ESP-IDF LVGL v8 da Waveshare no commit
+04cc7ee](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-4.3B/tree/04cc7ee4a85d796491084fc3baae3589b4f812cf/examples/ESP-IDF/08_lvgl_v8_demo)
+e com a [documentação RGB do ESP-IDF 5.5.2](https://docs.espressif.com/projects/esp-idf/en/v5.5.2/esp32s3/api-reference/peripherals/lcd/rgb_lcd.html):
+
+- O driver ativo usa 800x480, PCLK de 16 MHz, polaridade negativa, porches
+  horizontais e verticais 4/8/8 e pinagem RGB iguais ao exemplo oficial.
+  `include/ESP_Panel_Board_Custom.h` não é usado pelo driver atual; o DE
+  incorreto nesse arquivo de referência foi corrigido de GPIO0 para GPIO5.
+- O driver do ESP-IDF inicia lendo o primeiro framebuffer, mas o LVGL
+  também começava desenhando nele no modo direto. Em `lib/lvgl_port/`
+  a ordem inicial dos buffers foi invertida para renderizar no segundo
+  framebuffer. Isso corrige uma corrida na primeira atualização; ainda não
+  demonstra a causa de falhas posteriores.
+- O exemplo usa bounce buffers de 10 linhas; o projeto está em 20 linhas
+  como experimento. Cada um dos dois buffers usa 32.000 bytes de SRAM,
+  contra 16.000 bytes no exemplo. Aumentá-los não comprova a causa nem
+  garante ausência de falhas.
+- O ESP-IDF instalado (5.5.2, Arduino 3.3.7) está configurado com
+  `CONFIG_LCD_RGB_RESTART_IN_VSYNC=1` e sem `CONFIG_SPIRAM_XIP_FROM_PSRAM`.
+  Contenção de PSRAM ou interrupções atrasadas podem deslocar a imagem; o
+  reinício automático do DMA pode recuperar a sincronização, mas não
+  impede necessariamente cintilação. Não há evidência suficiente para
+  atribuir o sintoma a isso ou afirmar que exige desligar a tela.
+- O exemplo oficial atual usa `esp_lv_adapter` em `main.c`, não o
+  `components/lvgl_port.c` também presente na árvore. O projeto mantém seu
+  port LVGL próprio; equivalência funcional com o adaptador não foi provada.
+
+**Bancada pendente:** testar o firmware atual em todas as telas, inclusive
+imagem estática e transições; registrar foto/vídeo, momento do primeiro
+glitch e se afeta toda a imagem ou só objetos. Comparar nas mesmas condições
+com o exemplo oficial da placa. Se necessário, comparar 20 e 10 linhas de
+bounce buffer, alterando somente essa variável. Inspecionar também a
+alimentação e os conectores do LCD com a placa desligada. Não foi feita
+validação física nesta investigação.
+
+---
+
 Este documento registra os problemas reais enfrentados ao gravar e colocar em
 funcionamento os dois firmwares deste projeto pela primeira vez em hardware,
 as causas-raiz encontradas, as correções aplicadas e — principalmente — **onde

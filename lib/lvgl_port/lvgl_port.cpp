@@ -383,6 +383,9 @@ static lv_disp_t *display_init(esp_lcd_panel_handle_t panel_handle)
     void *fbs[3];
     ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(panel_handle, 3, &fbs[0], &fbs[1], &fbs[2]));
     buf1 = fbs[2]; // Set buf1 to the third frame buffer
+#elif LVGL_PORT_DIRECT_MODE && (EXAMPLE_LVGL_PORT_ROTATION_DEGREE == 0)
+    // O painel inicia exibindo o primeiro framebuffer; LVGL deve desenhar no segundo.
+    ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(panel_handle, 2, &buf2, &buf1));
 #else
     ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(panel_handle, 2, &buf1, &buf2)); // Get two frame buffers
 #endif

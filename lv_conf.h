@@ -144,7 +144,17 @@
  *With complex image decoders (e.g. PNG or JPG) caching can save the continuous open/decode of images.
  *However the opened images might consume additional RAM.
  *0: to disable caching*/
-#define LV_IMG_CACHE_DEF_SIZE 0
+// 0 forces a SINGLE shared cache entry (_lv_img_cache_single, see
+// lv_img_cache.c) reused by every lv_img object in the app: each time a
+// DIFFERENT image source is drawn, the decoder is closed and reopened from
+// scratch. The attitude gauges (src/lcd_main/main.cpp, create_attitude_gauge())
+// redraw up to 5 distinct true-color images every time telemetry updates
+// (lv_img_set_angle() on each), so with cache=0 this decoder churn repeats
+// on every single telemetry tick. Raised to 6 (room for all 5 distinct
+// image sources used in the UI - img_tb_horizon/rear/side/compass_rose/top)
+// so each keeps its own persistent decoder entry instead of reopening every
+// frame, cutting CPU time spent per telemetry update.
+#define LV_IMG_CACHE_DEF_SIZE 6
 
 /*Number of stops allowed per gradient. Increase this to allow more stops.
  *This adds (sizeof(lv_color_t) + 1) bytes per additional stop*/

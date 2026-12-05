@@ -8,12 +8,17 @@
  * |
  * | Tres telas, navegadas por gesto de arrastar (swipe):
  * |   - Tela principal: botoes dos reles + inclinacao resumida.
- * |   - Tela OBD-II (deslizar para a esquerda): medidores de inclinacao
- * |     lateral/frontal (MPU6050 da placa de reles) e temperatura de motor (dado real via
- * |     ELM327 Bluetooth Classico, lido pela placa de reles e repassado por
- * |     ESP-NOW - MsgType::ObdData, ver README.md). Temperatura de cambio
- * |     fica em "sem dados" permanentemente - nao ha PID Modo 01 padrao para
- * |     isso (e especifico de cada fabricante).
+ * |   - Painel (deslizar para a esquerda): HUD com velocidade, conta-giros em
+ * |     arco (RPM), 8 mostradores (temp. motor, carga, MAP, consumo, temp.
+ * |     cambio, combustivel, roll e pitch calibrados) e barra de status. Layout
+ * |     inspirado em github.com/ihmSelbst/ESP32-OBD-Display, reimplementado.
+ * |   - Tela OBD-II (deslizar para a esquerda): indicador de atitude (roll/
+ * |     pitch reais do MPU6050 da placa de reles, com fotos da Trailblazer
+ * |     e linha laranja que giram sobre uma escala fixa) e um
+ * |     placeholder de bussola (sem sensor - precisa de magnetometro externo,
+ * |     nao instalado, ver CLAUDE.md). Nao ha mais mostradores de
+ * |     "Temp. motor"/"Temp. cambio" aqui (removidos - a temperatura do
+ * |     motor continua real e aparece nas telas Painel e Info OBD-II).
  * |   - Tela OBD-II - Informacoes gerais (deslizar para a esquerda de novo):
  * |     parametros mais comuns em HUDs OBD-II comerciais (velocidade, RPM,
  * |     temperatura do motor, tensao da bateria, consumo estimado, carga do
@@ -40,12 +45,12 @@
  * |   "sem sensor" ate essa fiacao ser feita.
  * |
  * | NOT implemented yet (future phases, see README.md):
- * |   - Temperatura de cambio (precisaria de PID especifico do fabricante)
  * |   - Magnetic compass heading (needs an external magnetometer module)
  ******************************************************************************/
 
 #include <Arduino.h>
 #include <string.h>
+#include <math.h>
 #include <Preferences.h>
 #include <lvgl.h>
 #include "rgb_lcd_port.h"
@@ -54,6 +59,11 @@
 #include "gt911.h"
 #include "battery.h"
 #include "espnow_link.h"
+#include "vehicle_attitude_assets.h"
+#if LCD_RGB_DIAGNOSTICS
+#include "rgb_driver/rgb_diagnostics.h"
+#include "esp_timer.h"
+#endif
 
 using namespace remote_link;
 
@@ -72,15 +82,44 @@ static const uint32_t HEARTBEAT_INTERVAL_MS = 2000;
 // vem de um INA219 externo (ver lib/battery_ina219/battery.h) ligado na
 // bateria LiPo do conector da placa.
 static const uint32_t BATTERY_UPDATE_INTERVAL_MS = 5000;
+#if LCD_RGB_DIAGNOSTICS
+static const uint32_t RGB_DIAGNOSTICS_INTERVAL_MS = 5000;
+static esp_lcd_panel_handle_t s_diag_panel = NULL;
+#endif
 
 static const char *kChannelLabels[kRelayChannels] = {
     "AUX 1", "AUX 2", "AUX 3", "AUX 4"
 };
 
 // Faixas dos medidores (gauges) da tela OBD-II.
-static const float kTiltRangeDeg = 45.0f;   // medidores de inclinacao: -45..+45
-static const int kEngineTempMin = 40, kEngineTempMax = 130; // graus C
-static const int kTransTempMin  = 40, kTransTempMax  = 130; // graus C
+static const float kTiltRangeDeg = ATTITUDE_SCALE_MAX_DEG;
+
+// Limiar visual da tabela fornecida pelo usuario, nao um limite seguro ou
+// especificacao comprovada do veiculo. As constantes tambem geram as escalas.
+static const float kTiltRollCautionDeg = ATTITUDE_ROLL_CAUTION_DEG;
+static const float kTiltRollDangerDeg = ATTITUDE_ROLL_DANGER_DEG;
+static const float kTiltPitchCautionDeg = ATTITUDE_PITCH_CAUTION_DEG;
+static const float kTiltPitchDangerDeg = ATTITUDE_PITCH_DANGER_DEG;
+
+// Convencao de sinal: roll_deg positivo = lado
+// direito do carro mais baixo (tombando p/ a direita); pitch_deg positivo =
+// subindo (nariz/frente do carro para cima). kAttitudeRollSign/
+// kAttitudePitchSign convertem esses sinais fisicos no sentido de giro do
+// LVGL (horario positivo). A vista frontal inverte a esquerda/direita e a
+// foto lateral aponta para a esquerda.
+static const int kAttitudeRollSign = -1;
+static const int kAttitudePitchSign = 1;
+
+// Tela de painel (HUD): arco de RPM elipitico de 240 graus (de 150 a 390)
+// e 8 mostradores laterais. kDashRpmMax assume motor diesel (fim de escala
+// 5000 rpm); as faixas de cor (azul/verde/laranja/vermelho) seguem abaixo.
+static const int kDashCx = 400, kDashCy = 268;
+static const float kDashRx = 170.0f, kDashRy = 118.0f;
+static const int kDashRpmMax = 5000;
+static const int kDashRpmZoneEnd[4] = {1000, 3500, 4300, 5000};
+static const int kDashTileCount = 8;
+static const int kDashTileW = 195, kDashTileH = 78, kDashTileGap = 8;
+static const int kDashTileTop = 70;
 
 // ======================= State =============================================
 
@@ -94,8 +133,7 @@ static bool s_battery_sensor_present = false;
 
 // Dados do OBD-II, preenchidos a partir de MsgType::ObdData (ver onMessage())
 // enviado pela placa de reles, que fala com o adaptador ELM327 via Bluetooth
-// Classico (ver README.md). trans_temp_* ficam sempre invalidos - nao ha PID
-// Modo 01 padrao para temperatura de cambio (e especifico de cada fabricante).
+// Classico (ver README.md). A temperatura do cambio usa consulta especifica GM.
 // rpm/speed/voltage/fuel_rate sao os parametros mais comuns em HUDs OBD-II
 // comerciais (ver README.md); fuel_rate_lph e uma ESTIMATIVA calculada a
 // partir do MAF (nao e um PID padrao - ver relay_main/main.cpp).
@@ -121,6 +159,25 @@ struct ObdData {
     bool fuel_level_valid = false;
 };
 static ObdData s_obd_data;
+
+// Abaixo deste fluxo de combustivel (L/h) o consumo instantaneo em km/L nao
+// e calculado - perto de zero (ex. corte de injecao em desaceleracao) a
+// divisao daria um numero absurdamente alto sem significado pratico.
+static const float kObdFuelRateMinLph = 0.05f;
+
+// Converte o consumo estimado (L/h, calculado a partir do MAF - ver
+// relay_main/main.cpp) para km/L (unidade usada no Brasil para consumo
+// instantaneo), usando a velocidade atual: km/L = km/h / (L/h). Parado com
+// o motor ligado (velocidade 0) resulta em 0.0 km/L (consumindo
+// combustivel sem percorrer distancia) - um valor valido, nao um erro.
+static bool compute_instant_fuel_economy_kml(const ObdData &d, float *kml_out)
+{
+    if (!d.fuel_rate_valid || !d.speed_valid || d.fuel_rate_lph < kObdFuelRateMinLph) {
+        return false;
+    }
+    *kml_out = static_cast<float>(d.speed_kmh) / d.fuel_rate_lph;
+    return true;
+}
 
 // Telemetria da placa de reles (MsgType::StatusReport) alem do estado dos
 // canais (s_ui_mask): inclinacao do MPU6050 montado sobre ela e estado do
@@ -163,6 +220,7 @@ static const char *kTiltPrefsNamespace = "tilt";
 // ======================= UI widgets =========================================
 
 static lv_obj_t *s_screen_main = NULL;
+static lv_obj_t *s_screen_dash = NULL;
 static lv_obj_t *s_screen_obd = NULL;
 static lv_obj_t *s_screen_obd_info = NULL;
 static lv_obj_t *s_screen_dtc = NULL;
@@ -174,18 +232,15 @@ static lv_obj_t *s_relay_buttons[kRelayChannels];
 // Indicador de bateria (icone + percentual), replicado no canto superior
 // direito das 4 telas - ver update_battery_display().
 static lv_obj_t *s_label_battery_main = NULL;
+static lv_obj_t *s_label_battery_dash = NULL;
 static lv_obj_t *s_label_battery_obd = NULL;
 static lv_obj_t *s_label_battery_obd_info = NULL;
 static lv_obj_t *s_label_battery_dtc = NULL;
 
 // Tela OBD-II: medidores (gauges) + rotulos de valor numerico.
 static lv_obj_t *s_label_obd_status = NULL;
-static lv_obj_t *s_meter_roll = NULL, *s_meter_pitch = NULL;
-static lv_obj_t *s_meter_engine = NULL, *s_meter_trans = NULL;
-static lv_meter_indicator_t *s_needle_roll = NULL, *s_needle_pitch = NULL;
-static lv_meter_indicator_t *s_needle_engine = NULL, *s_needle_trans = NULL;
 static lv_obj_t *s_label_roll_val = NULL, *s_label_pitch_val = NULL;
-static lv_obj_t *s_label_engine_val = NULL, *s_label_trans_val = NULL;
+static lv_obj_t *s_car_roll = NULL, *s_car_pitch = NULL;
 
 // 3a tela: informacoes gerais do OBD-II + botao Conectar/Desconectar.
 static lv_obj_t *s_label_obd_info_status = NULL;
@@ -211,6 +266,9 @@ static lv_obj_t *s_label_dtc_summary = NULL;
 static lv_obj_t *s_list_dtc = NULL;
 static lv_obj_t *s_btn_dtc_read = NULL, *s_btn_dtc_clear = NULL;
 
+// Forward declaration - definida mais abaixo, junto da tela de painel.
+static void update_dashboard_screen();
+
 static void update_connection_label()
 {
     if (!lvgl_port_lock(50)) {
@@ -226,6 +284,7 @@ static void update_connection_label()
         lv_obj_set_style_text_color(s_label_conn, lv_palette_main(LV_PALETTE_RED), 0);
     }
     lvgl_port_unlock();
+    update_dashboard_screen();
 }
 
 // Cria o rotulo do indicador de bateria no canto superior direito de uma
@@ -288,6 +347,8 @@ static void update_battery_display()
 
     lv_label_set_text(s_label_battery_main, buf);
     lv_obj_set_style_text_color(s_label_battery_main, color, 0);
+    lv_label_set_text(s_label_battery_dash, buf);
+    lv_obj_set_style_text_color(s_label_battery_dash, color, 0);
     lv_label_set_text(s_label_battery_obd, buf);
     lv_obj_set_style_text_color(s_label_battery_obd, color, 0);
     lv_label_set_text(s_label_battery_obd_info, buf);
@@ -344,74 +405,116 @@ static void screen_gesture_event_cb(lv_event_t *e)
     lv_dir_t dir = lv_indev_get_gesture_dir(indev);
     lv_obj_t *scr = lv_event_get_current_target(e);
 
+    // Ordem das telas: principal, painel, OBD-II (medidores), OBD-II info, DTCs.
+    lv_obj_t *const screens[] = {s_screen_main, s_screen_dash, s_screen_obd, s_screen_obd_info, s_screen_dtc};
+    const int count = (int)(sizeof(screens) / sizeof(screens[0]));
+    int idx = -1;
+    for (int i = 0; i < count; i++) {
+        if (screens[i] == scr) {
+            idx = i;
+            break;
+        }
+    }
+
     // lv_indev_wait_release() evita que o "soltar o dedo" (fim do gesto)
     // seja processado como um clique no widget que ficar embaixo do dedo na
     // tela nova (ex.: acionar um rele sem querer so por ter voltado da tela
     // OBD-II deslizando o dedo ate em cima de um botao).
-    if (dir == LV_DIR_LEFT && scr == s_screen_main) {
+    if (dir == LV_DIR_LEFT && idx >= 0 && idx + 1 < count) {
         lv_indev_wait_release(indev);
-        lv_scr_load_anim(s_screen_obd, LV_SCR_LOAD_ANIM_MOVE_LEFT, 250, 0, false);
-    } else if (dir == LV_DIR_RIGHT && scr == s_screen_obd) {
+        lv_scr_load_anim(screens[idx + 1], LV_SCR_LOAD_ANIM_MOVE_LEFT, 250, 0, false);
+    } else if (dir == LV_DIR_RIGHT && idx > 0) {
         lv_indev_wait_release(indev);
-        lv_scr_load_anim(s_screen_main, LV_SCR_LOAD_ANIM_MOVE_RIGHT, 250, 0, false);
-    } else if (dir == LV_DIR_LEFT && scr == s_screen_obd) {
-        lv_indev_wait_release(indev);
-        lv_scr_load_anim(s_screen_obd_info, LV_SCR_LOAD_ANIM_MOVE_LEFT, 250, 0, false);
-    } else if (dir == LV_DIR_RIGHT && scr == s_screen_obd_info) {
-        lv_indev_wait_release(indev);
-        lv_scr_load_anim(s_screen_obd, LV_SCR_LOAD_ANIM_MOVE_RIGHT, 250, 0, false);
-    } else if (dir == LV_DIR_LEFT && scr == s_screen_obd_info) {
-        lv_indev_wait_release(indev);
-        lv_scr_load_anim(s_screen_dtc, LV_SCR_LOAD_ANIM_MOVE_LEFT, 250, 0, false);
-    } else if (dir == LV_DIR_RIGHT && scr == s_screen_dtc) {
-        lv_indev_wait_release(indev);
-        lv_scr_load_anim(s_screen_obd_info, LV_SCR_LOAD_ANIM_MOVE_RIGHT, 250, 0, false);
+        lv_scr_load_anim(screens[idx - 1], LV_SCR_LOAD_ANIM_MOVE_RIGHT, 250, 0, false);
     }
 }
 
-// Medidor circular generico usado tanto para inclinacao quanto para
-// temperatura. zone_colors/zone_bounds (opcionais, len zone_count) desenham
-// arcos coloridos de faixa (ex.: frio/normal/quente); passe zone_count=0
-// para um medidor "neutro" (usado nos de inclinacao).
-static void create_gauge(lv_obj_t *parent, int x, int y, int w, const char *title,
-                          int32_t min_val, int32_t max_val, uint32_t angle_range, uint32_t rotation,
-                          const int32_t *zone_bounds, const lv_color_t *zone_colors, int zone_count,
-                          lv_obj_t **meter_out, lv_meter_indicator_t **needle_out, lv_obj_t **value_label_out,
-                          const char *initial_value_text, lv_color_t initial_value_color)
+// Fundo e escala ficam parados; a foto e a linha laranja giram juntas.
+static void create_attitude_gauge(lv_obj_t *parent, int x, int y, int w, const char *title,
+                                   const lv_img_dsc_t *background_img_src, const lv_img_dsc_t *car_img_src,
+                                   lv_obj_t **value_label_out, lv_obj_t **car_img_out)
 {
+    lv_obj_t *clip = lv_obj_create(parent);
+    lv_obj_set_size(clip, w, w);
+    lv_obj_set_pos(clip, x, y);
+    lv_obj_set_style_radius(clip, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_clip_corner(clip, true, 0);
+    lv_obj_set_style_bg_color(clip, lv_color_black(), 0);
+    lv_obj_set_style_border_width(clip, 0, 0);
+    lv_obj_set_style_pad_all(clip, 0, 0);
+    lv_obj_clear_flag(clip, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(clip, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *background = lv_img_create(clip);
+    lv_img_set_src(background, background_img_src);
+    lv_obj_center(background);
+
+    lv_obj_t *car = lv_img_create(clip);
+    lv_img_set_src(car, car_img_src);
+    lv_img_set_antialias(car, true);
+    lv_obj_center(car);
+
+    lv_obj_t *title_lbl = lv_label_create(clip);
+    lv_label_set_text(title_lbl, title);
+    lv_obj_set_style_text_font(title_lbl, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(title_lbl, lv_color_hex(0xffba00), 0);
+    lv_obj_align(title_lbl, LV_ALIGN_TOP_MID, 0, 8);
+
+    lv_obj_t *value_lbl = lv_label_create(clip);
+    lv_obj_set_width(value_lbl, w - 20);
+    lv_obj_set_style_text_align(value_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(value_lbl, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(value_lbl, lv_color_hex(0xffba00), 0);
+    lv_label_set_text(value_lbl, "--");
+    lv_obj_align(value_lbl, LV_ALIGN_BOTTOM_MID, 0, -16);
+
+    *value_label_out = value_lbl;
+    *car_img_out = car;
+}
+
+// Sem magnetometro, a rosa nao indica direcao real. Ela e uma camada
+// separada do carro para permitir sua rotacao quando houver heading valido.
+static void create_compass_placeholder(lv_obj_t *parent, int x, int y, int w, const char *title)
+{
+    lv_obj_t *clip = lv_obj_create(parent);
+    lv_obj_set_size(clip, w, w);
+    lv_obj_set_pos(clip, x, y);
+    lv_obj_set_style_radius(clip, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_clip_corner(clip, true, 0);
+    lv_obj_set_style_bg_color(clip, lv_color_black(), 0);
+    lv_obj_set_style_border_width(clip, 0, 0);
+    lv_obj_set_style_pad_all(clip, 0, 0);
+    lv_obj_clear_flag(clip, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(clip, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *background = lv_img_create(clip);
+    lv_img_set_src(background, &img_tb_compass_bg);
+    lv_obj_center(background);
+
+    lv_obj_t *rose = lv_img_create(clip);
+    lv_img_set_src(rose, &img_tb_compass_rose);
+    lv_img_set_antialias(rose, true);
+    lv_obj_center(rose);
+
+    lv_obj_t *car = lv_img_create(clip);
+    lv_img_set_src(car, &img_tb_top);
+    lv_obj_center(car);
+
     lv_obj_t *title_lbl = lv_label_create(parent);
     lv_label_set_text(title_lbl, title);
-    lv_obj_set_style_text_color(title_lbl, lv_color_white(), 0);
-    lv_obj_set_pos(title_lbl, x, y - 22);
-
-    lv_obj_t *meter = lv_meter_create(parent);
-    lv_obj_set_size(meter, w, w);
-    lv_obj_set_pos(meter, x, y);
-    lv_obj_set_style_bg_color(meter, lv_color_hex(0x1b2127), LV_PART_MAIN);
-    lv_obj_set_style_border_width(meter, 0, LV_PART_MAIN);
-
-    lv_meter_scale_t *scale = lv_meter_add_scale(meter);
-    lv_meter_set_scale_range(meter, scale, min_val, max_val, angle_range, rotation);
-    lv_meter_set_scale_ticks(meter, scale, 9, 2, 8, lv_palette_main(LV_PALETTE_GREY));
-    lv_meter_set_scale_major_ticks(meter, scale, 3, 3, 12, lv_color_white(), 12);
-
-    for (int i = 0; i < zone_count; i++) {
-        lv_meter_indicator_t *zone = lv_meter_add_arc(meter, scale, 6, zone_colors[i], 0);
-        lv_meter_set_indicator_start_value(meter, zone, zone_bounds[i]);
-        lv_meter_set_indicator_end_value(meter, zone, zone_bounds[i + 1]);
-    }
-
-    lv_meter_indicator_t *needle = lv_meter_add_needle_line(meter, scale, 3, lv_color_white(), -10);
-    lv_meter_set_indicator_value(meter, needle, min_val);
+    lv_obj_set_width(title_lbl, w);
+    lv_obj_set_style_text_align(title_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(title_lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(title_lbl, lv_color_hex(0xffba00), 0);
+    lv_obj_set_pos(title_lbl, x, y - 25);
 
     lv_obj_t *value_lbl = lv_label_create(parent);
-    lv_label_set_text(value_lbl, initial_value_text);
-    lv_obj_set_style_text_color(value_lbl, initial_value_color, 0);
+    lv_obj_set_width(value_lbl, w);
+    lv_obj_set_style_text_align(value_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(value_lbl, &lv_font_montserrat_16, 0);
+    lv_label_set_text(value_lbl, "sem sensor");
+    lv_obj_set_style_text_color(value_lbl, lv_palette_main(LV_PALETTE_GREY), 0);
     lv_obj_set_pos(value_lbl, x, y + w + 6);
-
-    *meter_out = meter;
-    *needle_out = needle;
-    *value_label_out = value_lbl;
 }
 
 static void create_main_screen()
@@ -472,7 +575,7 @@ static void create_main_screen()
     lv_obj_set_style_text_color(s_label_tilt, lv_color_white(), 0);
 
     lv_obj_t *hint = lv_label_create(scr);
-    lv_label_set_text(hint, "Deslize p/ esquerda: OBD-II >");
+    lv_label_set_text(hint, "Deslize p/ esquerda: Painel >");
     lv_obj_set_style_text_color(hint, lv_palette_main(LV_PALETTE_GREY), 0);
     lv_obj_align(hint, LV_ALIGN_BOTTOM_RIGHT, -20, -15);
 }
@@ -497,49 +600,33 @@ static void create_obd_screen()
 
     s_label_battery_obd = create_battery_label(scr);
 
-    // 4 medidores lado a lado: inclinacao lateral/frontal (dados reais, do
-    // MPU6050 da placa de reles, via ESP-NOW) + temperatura de motor/cambio (aguardando adaptador
-    // OBD-II - ver README.md "Roadmap"). "top" comeca em 100 (em vez de 75)
-    // para abrir espaco vertical para o indicador de bateria logo acima,
-    // que fica por cima do titulo do 4o medidor (lado direito da tela).
-    const int w = 170, gap = 20, margin = 20, top = 100;
+    // 3 medidores lado a lado, ocupando toda a largura da tela: inclinacao
+    // lateral/frontal (dados reais, do MPU6050 da placa de reles, via
+    // ESP-NOW) + bussola (placeholder sem sensor - ver
+    // create_compass_placeholder()). Os antigos medidores ocultos de
+    // "Temp. motor"/"Temp. cambio" foram removidos daqui (a temperatura do
+    // motor continua real e visivel nas telas Painel e Info OBD-II - ver
+    // dashboard_refresh_locked() e update_obd_info_screen()); sem eles, os
+    // 3 mostradores restantes podem ser maiores (so o diametro do mostrador
+    // "w" cresce - o tamanho da silhueta do carro vem das imagens em
+    // vehicle_attitude_assets.h, independente de w). "top" comeca em 100
+    // (em vez de 75) para abrir espaco vertical para o indicador de
+    // bateria logo acima, que fica por cima do titulo do 3o medidor (lado
+    // direito da tela).
+    const int w = 220, gap = 50, margin = 20, top = 100;
     int x0 = margin;
     int x1 = margin + 1 * (w + gap);
     int x2 = margin + 2 * (w + gap);
-    int x3 = margin + 3 * (w + gap);
 
-    create_gauge(scr, x0, top, w, "Inclinacao lateral", -(int)kTiltRangeDeg, (int)kTiltRangeDeg, 180, 180,
-                 NULL, NULL, 0, &s_meter_roll, &s_needle_roll, &s_label_roll_val, "-- graus", lv_color_white());
+    create_attitude_gauge(scr, x0, top, w, "Roll", &img_tb_roll_bg, &img_tb_roll,
+                          &s_label_roll_val, &s_car_roll);
+    create_attitude_gauge(scr, x1, top, w, "Pitch", &img_tb_pitch_bg, &img_tb_pitch,
+                          &s_label_pitch_val, &s_car_pitch);
 
-    create_gauge(scr, x1, top, w, "Inclinacao frontal", -(int)kTiltRangeDeg, (int)kTiltRangeDeg, 180, 180,
-                 NULL, NULL, 0, &s_meter_pitch, &s_needle_pitch, &s_label_pitch_val, "-- graus", lv_color_white());
-
-    static const int32_t engine_zones[4] = {kEngineTempMin, 70, 105, kEngineTempMax};
-    static const lv_color_t engine_colors[3] = {
-        lv_palette_main(LV_PALETTE_BLUE), lv_palette_main(LV_PALETTE_GREEN), lv_palette_main(LV_PALETTE_RED)
-    };
-    create_gauge(scr, x2, top, w, "Temp. motor", kEngineTempMin, kEngineTempMax, 270, 135,
-                 engine_zones, engine_colors, 3, &s_meter_engine, &s_needle_engine, &s_label_engine_val,
-                 "sem dados", lv_palette_main(LV_PALETTE_GREY));
-
-    static const int32_t trans_zones[4] = {kTransTempMin, 70, 105, kTransTempMax};
-    static const lv_color_t trans_colors[3] = {
-        lv_palette_main(LV_PALETTE_BLUE), lv_palette_main(LV_PALETTE_GREEN), lv_palette_main(LV_PALETTE_RED)
-    };
-    create_gauge(scr, x3, top, w, "Temp. cambio", kTransTempMin, kTransTempMax, 270, 135,
-                 trans_zones, trans_colors, 3, &s_meter_trans, &s_needle_trans, &s_label_trans_val,
-                 "sem dados", lv_palette_main(LV_PALETTE_GREY));
-
-    lv_obj_t *note = lv_label_create(scr);
-    lv_label_set_text(note,
-        "Temp. motor: ELM327 Bluetooth Classico via placa de reles (PID 0105)\n"
-        "Temp. cambio: sem PID OBD-II padrao (especifico de fabricante - nao implementado)\n"
-        "Bussola requer magnetometro externo (nao instalado)");
-    lv_obj_set_style_text_color(note, lv_palette_main(LV_PALETTE_GREY), 0);
-    lv_obj_align(note, LV_ALIGN_BOTTOM_LEFT, 20, -35);
+    create_compass_placeholder(scr, x2, top, w, "Bussola");
 
     lv_obj_t *hint = lv_label_create(scr);
-    lv_label_set_text(hint, "< Deslize p/ direita: Reles");
+    lv_label_set_text(hint, "< Deslize p/ direita: Painel");
     lv_obj_set_style_text_color(hint, lv_palette_main(LV_PALETTE_GREY), 0);
     lv_obj_align(hint, LV_ALIGN_BOTTOM_RIGHT, -20, -15);
 
@@ -667,7 +754,7 @@ static void create_obd_info_screen()
     s_label_obd_rpm_val    = create_info_row(scr, row_x, row_y0 + row_gap * 1, "RPM do motor:");
     s_label_obd_temp_val   = create_info_row(scr, row_x, row_y0 + row_gap * 2, "Temp. motor:");
     s_label_obd_voltage_val = create_info_row(scr, row_x, row_y0 + row_gap * 3, "Tensao da bateria:");
-    s_label_obd_fuel_val   = create_info_row(scr, row_x, row_y0 + row_gap * 4, "Consumo (estimado):");
+    s_label_obd_fuel_val   = create_info_row(scr, row_x, row_y0 + row_gap * 4, "Consumo instantaneo:");
 
     // 2a coluna: PIDs extras confirmados suportados no veiculo de teste
     // (0104/010B/012F - ver tabela.md), sem precisar de estimativa.
@@ -682,8 +769,8 @@ static void create_obd_info_screen()
 
     lv_obj_t *note = lv_label_create(scr);
     lv_label_set_text(note,
-        "Consumo estimado a partir do fluxo de ar (MAF) - assume AFR 14.5:1 e\n"
-        "densidade do diesel 832 g/L; pode variar com a qualidade do combustivel.");
+        "Consumo instantaneo (km/L) = velocidade / vazao estimada (MAF, AFR\n"
+        "14.5:1, diesel 832 g/L); parado com o motor ligado mostra 0.0 km/L.");
     lv_obj_set_style_text_color(note, lv_palette_main(LV_PALETTE_GREY), 0);
     lv_obj_align(note, LV_ALIGN_BOTTOM_LEFT, 20, -35);
 
@@ -793,6 +880,386 @@ static void create_dtc_screen()
     lv_obj_align(hint, LV_ALIGN_BOTTOM_RIGHT, -20, -15);
 }
 
+// ======================= Tela de painel (HUD) ===============================
+
+static lv_obj_t *s_dash_speed_lbl = NULL, *s_dash_rpm_lbl = NULL;
+static lv_obj_t *s_dash_tile_val[kDashTileCount];
+static lv_obj_t *s_dash_status_lbl[4];
+static lv_obj_t *s_dash_needle = NULL;
+static lv_point_t s_dash_needle_pts[2];
+static lv_point_t s_dash_base_pts[61];
+static lv_point_t s_dash_zone_pts[4][61];
+static lv_point_t s_dash_tick_pts[21][2];
+
+static const uint32_t kDashColBlue = 0x00BFFF, kDashColGreen = 0xA8FF00;
+static const uint32_t kDashColOrange = 0xFF8A00, kDashColRed = 0xFF304F;
+static const uint32_t kDashColPurple = 0x8A2BE2, kDashColGrey = 0x7D8795;
+
+static float dash_angle(float rpm)
+{
+    rpm = rpm < 0.0f ? 0.0f : (rpm > kDashRpmMax ? (float)kDashRpmMax : rpm);
+    return (150.0f + 240.0f * rpm / kDashRpmMax) * PI / 180.0f;
+}
+
+static lv_point_t dash_ellipse_pt(float angle, float scale)
+{
+    lv_point_t p;
+    p.x = (lv_coord_t)(kDashCx + cosf(angle) * kDashRx * scale);
+    p.y = (lv_coord_t)(kDashCy + sinf(angle) * kDashRy * scale);
+    return p;
+}
+
+// Elementos decorativos nao devem roubar toques nem gestos da tela.
+static void dash_passive(lv_obj_t *obj)
+{
+    lv_obj_clear_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+static lv_obj_t *dash_create_line(lv_obj_t *parent, lv_point_t *pts, uint16_t count, int width, uint32_t color)
+{
+    lv_obj_t *line = lv_line_create(parent);
+    lv_line_set_points(line, pts, count);
+    lv_obj_set_style_line_width(line, width, 0);
+    lv_obj_set_style_line_color(line, lv_color_hex(color), 0);
+    lv_obj_set_style_line_rounded(line, true, 0);
+    dash_passive(line);
+    return line;
+}
+
+static void create_dash_tile(lv_obj_t *parent, int x, int y, const char *title, const char *unit,
+                             uint32_t color, lv_obj_t **value_out)
+{
+    lv_obj_t *p = lv_obj_create(parent);
+    lv_obj_set_size(p, kDashTileW, kDashTileH);
+    lv_obj_set_pos(p, x, y);
+    lv_obj_set_style_bg_color(p, lv_color_hex(0x11151D), 0);
+    lv_obj_set_style_bg_grad_color(p, lv_color_hex(0x191E28), 0);
+    lv_obj_set_style_bg_grad_dir(p, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_border_width(p, 1, 0);
+    lv_obj_set_style_border_color(p, lv_color_hex(0x303743), 0);
+    lv_obj_set_style_radius(p, 12, 0);
+    lv_obj_set_style_pad_left(p, 14, 0);
+    lv_obj_set_style_pad_right(p, 10, 0);
+    lv_obj_set_style_pad_top(p, 7, 0);
+    lv_obj_set_style_pad_bottom(p, 6, 0);
+    dash_passive(p);
+
+    lv_obj_t *t = lv_label_create(p);
+    lv_label_set_text(t, title);
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(t, lv_color_hex(color), 0);
+    lv_obj_align(t, LV_ALIGN_TOP_LEFT, 0, 0);
+
+    *value_out = lv_label_create(p);
+    lv_label_set_text(*value_out, "--");
+    lv_obj_set_style_text_font(*value_out, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(*value_out, lv_color_hex(kDashColGrey), 0);
+    lv_obj_align(*value_out, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+    lv_obj_t *u = lv_label_create(p);
+    lv_label_set_text(u, unit);
+    lv_obj_set_style_text_font(u, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(u, lv_color_hex(kDashColGrey), 0);
+    lv_obj_align(u, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+
+    lv_obj_t *accent = lv_obj_create(p);
+    lv_obj_set_size(accent, 5, kDashTileH - 2);
+    lv_obj_align(accent, LV_ALIGN_LEFT_MID, -14, 0);
+    lv_obj_set_style_bg_color(accent, lv_color_hex(color), 0);
+    lv_obj_set_style_border_width(accent, 0, 0);
+    lv_obj_set_style_radius(accent, 3, 0);
+    dash_passive(accent);
+}
+
+// Painel estilo HUD: velocidade, conta-giros em arco e 8 mostradores
+// (OBD-II + inclinacao calibrada), com barra de status embaixo.
+static void create_dash_screen()
+{
+    s_screen_dash = lv_obj_create(NULL);
+    lv_obj_t *scr = s_screen_dash;
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x05060A), 0);
+    lv_obj_set_style_bg_grad_color(scr, lv_color_hex(0x14121F), 0);
+    lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, 0);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(scr, screen_gesture_event_cb, LV_EVENT_GESTURE, NULL);
+
+    lv_obj_t *bar = lv_obj_create(scr);
+    lv_obj_set_size(bar, 800, 3);
+    lv_obj_set_pos(bar, 0, 0);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(kDashColPurple), 0);
+    lv_obj_set_style_bg_grad_color(bar, lv_color_hex(kDashColBlue), 0);
+    lv_obj_set_style_bg_grad_dir(bar, LV_GRAD_DIR_HOR, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_set_style_radius(bar, 0, 0);
+    dash_passive(bar);
+
+    lv_obj_t *title = lv_label_create(scr);
+    lv_label_set_text(title, "PAINEL");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xF4F6F8), 0);
+    lv_obj_set_pos(title, 20, 8);
+
+    lv_obj_t *sub = lv_label_create(scr);
+    lv_label_set_text(sub, "DADOS DO VEICULO  |  OBD-II");
+    lv_obj_set_style_text_font(sub, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(sub, lv_color_hex(kDashColGrey), 0);
+    lv_obj_set_pos(sub, 21, 38);
+
+    s_label_battery_dash = create_battery_label(scr);
+    lv_obj_align(s_label_battery_dash, LV_ALIGN_TOP_RIGHT, -20, 15);
+
+    static lv_point_t header_left[] = {{0, 62}, {340, 62}, {350, 56}, {360, 48}};
+    static lv_point_t header_right[] = {{440, 48}, {450, 56}, {460, 62}, {799, 62}};
+    dash_create_line(scr, header_left, 4, 1, kDashColPurple);
+    dash_create_line(scr, header_right, 4, 1, kDashColBlue);
+
+    s_dash_speed_lbl = lv_label_create(scr);
+    lv_label_set_text(s_dash_speed_lbl, "--");
+    lv_obj_set_style_text_font(s_dash_speed_lbl, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(s_dash_speed_lbl, lv_color_hex(0xF4F6F8), 0);
+    // Largura FIXA + texto centralizado dentro dela (em vez de deixar o
+    // label se auto-ajustar ao conteudo): com largura automatica, o LVGL
+    // recalcula o LV_ALIGN_TOP_MID a cada lv_label_set_text() com base na
+    // largura atual do texto - como a quantidade de digitos da velocidade
+    // muda a toda hora com dado real, o numero "pulava" horizontalmente a
+    // cada atualizacao (bug reportado como "oscilacao" da tela, so visivel
+    // com a placa de reles conectada mandando dados de verdade).
+    lv_obj_set_width(s_dash_speed_lbl, 220);
+    lv_obj_set_style_text_align(s_dash_speed_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_dash_speed_lbl, LV_ALIGN_TOP_MID, 0, 68);
+
+    lv_obj_t *speed_unit = lv_label_create(scr);
+    lv_label_set_text(speed_unit, "KM/H");
+    lv_obj_set_style_text_font(speed_unit, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(speed_unit, lv_color_hex(kDashColPurple), 0);
+    lv_obj_align(speed_unit, LV_ALIGN_TOP_MID, 0, 120);
+
+    // Arco base + faixas coloridas (60 segmentos ao longo dos 240 graus).
+    for (int i = 0; i <= 60; i++) {
+        s_dash_base_pts[i] = dash_ellipse_pt((150.0f + 240.0f * i / 60.0f) * PI / 180.0f, 1.0f);
+    }
+    dash_create_line(scr, s_dash_base_pts, 61, 13, 0x252B35);
+
+    const uint32_t zone_colors[4] = {kDashColBlue, kDashColGreen, kDashColOrange, kDashColRed};
+    int zone_start = 0;
+    for (int z = 0; z < 4; z++) {
+        int zone_end = kDashRpmZoneEnd[z] * 60 / kDashRpmMax;
+        int n = zone_end - zone_start + 1;
+        for (int p = 0; p < n; p++) {
+            s_dash_zone_pts[z][p] = s_dash_base_pts[zone_start + p];
+        }
+        dash_create_line(scr, s_dash_zone_pts[z], (uint16_t)n, 10, zone_colors[z]);
+        zone_start = zone_end;
+    }
+
+    // Marcas a cada 250 rpm (maiores a cada 1000).
+    for (int i = 0; i <= 20; i++) {
+        float rpm = i * (kDashRpmMax / 20.0f);
+        bool major = (i % 4) == 0;
+        float a = dash_angle(rpm);
+        s_dash_tick_pts[i][0] = dash_ellipse_pt(a, major ? 0.86f : 0.92f);
+        s_dash_tick_pts[i][1] = dash_ellipse_pt(a, 1.0f);
+        uint32_t color = rpm >= kDashRpmZoneEnd[2] ? kDashColRed
+                       : rpm >= kDashRpmZoneEnd[1] ? kDashColOrange
+                       : rpm >= kDashRpmZoneEnd[0] ? kDashColGreen
+                                                   : kDashColBlue;
+        dash_create_line(scr, s_dash_tick_pts[i], 2, major ? 4 : 2, color);
+    }
+
+    for (int k = 0; k <= kDashRpmMax / 1000; k++) {
+        lv_point_t p = dash_ellipse_pt(dash_angle(k * 1000.0f), 0.72f);
+        lv_obj_t *lbl = lv_label_create(scr);
+        char buf[4];
+        snprintf(buf, sizeof(buf), "%d", k);
+        lv_label_set_text(lbl, buf);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(0xF4F6F8), 0);
+        lv_obj_set_pos(lbl, p.x - 7, p.y - 10);
+        dash_passive(lbl);
+    }
+
+    lv_obj_t *scale_txt = lv_label_create(scr);
+    lv_label_set_text(scale_txt, "RPM x 1000");
+    lv_obj_set_style_text_font(scale_txt, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(scale_txt, lv_color_hex(kDashColGrey), 0);
+    lv_obj_align(scale_txt, LV_ALIGN_TOP_MID, 0, kDashCy - 52);
+    dash_passive(scale_txt);
+
+    s_dash_rpm_lbl = lv_label_create(scr);
+    lv_label_set_text(s_dash_rpm_lbl, "--");
+    lv_obj_set_style_text_font(s_dash_rpm_lbl, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(s_dash_rpm_lbl, lv_color_hex(0xF4F6F8), 0);
+    // Mesma correcao de largura fixa + texto centralizado que s_dash_speed_lbl
+    // (ver comentario la acima) - o RPM varia ainda mais rapido/com mais
+    // digitos que a velocidade, entao era o que mais "oscilava".
+    lv_obj_set_width(s_dash_rpm_lbl, 220);
+    lv_obj_set_style_text_align(s_dash_rpm_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_dash_rpm_lbl, LV_ALIGN_TOP_MID, 0, kDashCy + 22);
+
+    lv_obj_t *rpm_unit = lv_label_create(scr);
+    lv_label_set_text(rpm_unit, "RPM");
+    lv_obj_set_style_text_font(rpm_unit, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(rpm_unit, lv_color_hex(kDashColPurple), 0);
+    lv_obj_align(rpm_unit, LV_ALIGN_TOP_MID, 0, kDashCy + 76);
+
+    s_dash_needle_pts[0].x = kDashCx;
+    s_dash_needle_pts[0].y = kDashCy;
+    s_dash_needle_pts[1] = dash_ellipse_pt(dash_angle(0), 0.80f);
+    s_dash_needle = dash_create_line(scr, s_dash_needle_pts, 2, 5, 0xF4F6F8);
+
+    lv_obj_t *hub = lv_obj_create(scr);
+    lv_obj_set_size(hub, 18, 18);
+    lv_obj_set_pos(hub, kDashCx - 9, kDashCy - 9);
+    lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(hub, lv_color_hex(kDashColPurple), 0);
+    lv_obj_set_style_border_width(hub, 3, 0);
+    lv_obj_set_style_border_color(hub, lv_color_hex(0xF4F6F8), 0);
+    dash_passive(hub);
+
+    struct TileDef {
+        const char *title;
+        const char *unit;
+        uint32_t color;
+    };
+    static const TileDef tiles[kDashTileCount] = {
+        {"TEMP. MOTOR", "C", kDashColOrange},
+        {"CARGA MOTOR", "%", kDashColBlue},
+        {"MAP ADMISSAO", "kPa", kDashColGreen},
+        {"CONSUMO EST.", "km/L", kDashColPurple},
+        {"TEMP. CAMBIO", "C", kDashColGreen},
+        {"COMBUSTIVEL", "%", kDashColOrange},
+        {"ROLL (LATERAL)", "graus", kDashColBlue},
+        {"PITCH (FRONTAL)", "graus", kDashColPurple},
+    };
+    const int left_x = 12, right_x = 800 - 12 - kDashTileW;
+    for (int i = 0; i < kDashTileCount; i++) {
+        int col_x = i < 4 ? left_x : right_x;
+        int y = kDashTileTop + (i % 4) * (kDashTileH + kDashTileGap);
+        create_dash_tile(scr, col_x, y, tiles[i].title, tiles[i].unit, tiles[i].color, &s_dash_tile_val[i]);
+    }
+
+    lv_obj_t *status_bar = lv_obj_create(scr);
+    lv_obj_set_size(status_bar, 776, 34);
+    lv_obj_set_pos(status_bar, 12, 436);
+    lv_obj_set_style_bg_color(status_bar, lv_color_hex(0x0B0E14), 0);
+    lv_obj_set_style_border_width(status_bar, 1, 0);
+    lv_obj_set_style_border_color(status_bar, lv_color_hex(0x353B47), 0);
+    lv_obj_set_style_radius(status_bar, 9, 0);
+    lv_obj_set_style_pad_all(status_bar, 0, 0);
+    dash_passive(status_bar);
+
+    const int item_x[4] = {16, 206, 396, 586};
+    const char *initial[4] = {"OBD-II OFFLINE", "RELE OFFLINE", "BATERIA --.- V", "RESERV. --"};
+    for (int i = 0; i < 4; i++) {
+        if (i > 0) {
+            lv_obj_t *sep = lv_obj_create(status_bar);
+            lv_obj_set_size(sep, 1, 18);
+            lv_obj_set_pos(sep, item_x[i] - 12, 7);
+            lv_obj_set_style_bg_color(sep, lv_color_hex(0x303640), 0);
+            lv_obj_set_style_border_width(sep, 0, 0);
+            dash_passive(sep);
+        }
+        s_dash_status_lbl[i] = lv_label_create(status_bar);
+        lv_label_set_text(s_dash_status_lbl[i], initial[i]);
+        lv_obj_set_style_text_font(s_dash_status_lbl[i], &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(s_dash_status_lbl[i], lv_color_hex(kDashColGrey), 0);
+        lv_obj_set_pos(s_dash_status_lbl[i], item_x[i], 8);
+    }
+}
+
+// Atualiza todos os valores do painel a partir do estado atual (dados OBD-II,
+// telemetria do rele e inclinacao calibrada). Chamar com o lock do LVGL ja
+// tomado; update_dashboard_screen() cobre quem chama de fora dele.
+static void dashboard_refresh_locked()
+{
+    if (!s_screen_dash) {
+        return;
+    }
+
+    char buf[24];
+    auto set_label = [](lv_obj_t *label, const char *text, lv_color_t color) {
+        const char *current_text = lv_label_get_text(label);
+        if (!current_text || strcmp(current_text, text) != 0) {
+            lv_label_set_text(label, text);
+        }
+        if (lv_obj_get_style_text_color(label, LV_PART_MAIN).full != color.full) {
+            lv_obj_set_style_text_color(label, color, 0);
+        }
+    };
+    auto set_val = [&set_label](lv_obj_t *label, bool valid, const char *text) {
+        set_label(label, valid ? text : "--", lv_color_hex(valid ? 0xF4F6F8 : kDashColGrey));
+    };
+    auto set_status = [&set_label](lv_obj_t *label, const char *text, uint32_t color) {
+        set_label(label, text, lv_color_hex(color));
+    };
+
+    snprintf(buf, sizeof(buf), "%u", s_obd_data.speed_kmh);
+    set_val(s_dash_speed_lbl, s_obd_data.speed_valid, buf);
+    snprintf(buf, sizeof(buf), "%u", s_obd_data.rpm);
+    set_val(s_dash_rpm_lbl, s_obd_data.rpm_valid, buf);
+
+    float needle_rpm = s_obd_data.rpm_valid ? (float)s_obd_data.rpm : 0.0f;
+    lv_point_t needle_point = dash_ellipse_pt(dash_angle(needle_rpm), 0.80f);
+    if (s_dash_needle_pts[1].x != needle_point.x || s_dash_needle_pts[1].y != needle_point.y) {
+        s_dash_needle_pts[1] = needle_point;
+        lv_line_set_points(s_dash_needle, s_dash_needle_pts, 2);
+    }
+
+    snprintf(buf, sizeof(buf), "%.0f", s_obd_data.engine_temp_c);
+    set_val(s_dash_tile_val[0], s_obd_data.engine_temp_valid, buf);
+    snprintf(buf, sizeof(buf), "%u", s_obd_data.engine_load_pct);
+    set_val(s_dash_tile_val[1], s_obd_data.engine_load_valid, buf);
+    snprintf(buf, sizeof(buf), "%u", s_obd_data.map_kpa);
+    set_val(s_dash_tile_val[2], s_obd_data.map_valid, buf);
+    float dash_kml = 0.0f;
+    bool dash_kml_valid = compute_instant_fuel_economy_kml(s_obd_data, &dash_kml);
+    snprintf(buf, sizeof(buf), "%.1f", dash_kml);
+    set_val(s_dash_tile_val[3], dash_kml_valid, buf);
+    snprintf(buf, sizeof(buf), "%.0f", s_obd_data.trans_temp_c);
+    set_val(s_dash_tile_val[4], s_obd_data.trans_temp_valid, buf);
+    snprintf(buf, sizeof(buf), "%u", s_obd_data.fuel_level_pct);
+    set_val(s_dash_tile_val[5], s_obd_data.fuel_level_valid, buf);
+
+    snprintf(buf, sizeof(buf), "%.1f", s_tilt_roll_raw - s_tilt_roll_offset);
+    set_val(s_dash_tile_val[6], s_tilt_raw_valid, buf);
+    snprintf(buf, sizeof(buf), "%.1f", s_tilt_pitch_raw - s_tilt_pitch_offset);
+    set_val(s_dash_tile_val[7], s_tilt_raw_valid, buf);
+
+    if (s_obd_data.connected) {
+        set_status(s_dash_status_lbl[0], "OBD-II ONLINE", kDashColGreen);
+    } else {
+        set_status(s_dash_status_lbl[0], "OBD-II OFFLINE", kDashColRed);
+    }
+    if (s_paired) {
+        set_status(s_dash_status_lbl[1], "RELE CONECTADO", kDashColGreen);
+    } else {
+        set_status(s_dash_status_lbl[1], "RELE OFFLINE", kDashColRed);
+    }
+    if (s_obd_data.voltage_valid) {
+        snprintf(buf, sizeof(buf), "BATERIA %.1f V", s_obd_data.voltage_v);
+        set_status(s_dash_status_lbl[2], buf, 0xF4F6F8);
+    } else {
+        set_status(s_dash_status_lbl[2], "BATERIA --.- V", kDashColGrey);
+    }
+    if (!s_relay_telemetry.water_level_valid) {
+        set_status(s_dash_status_lbl[3], "RESERV. --", kDashColGrey);
+    } else if (s_relay_telemetry.water_level_low) {
+        set_status(s_dash_status_lbl[3], "RESERV. BAIXO", kDashColRed);
+    } else {
+        set_status(s_dash_status_lbl[3], "RESERV. OK", kDashColGreen);
+    }
+}
+
+static void update_dashboard_screen()
+{
+    if (!lvgl_port_lock(50)) {
+        return;
+    }
+    dashboard_refresh_locked();
+    lvgl_port_unlock();
+}
+
 // Atualiza o rotulo de texto (tela principal) e os medidores de inclinacao
 // (tela OBD-II) a partir de uma leitura de inclinacao (MPU6050 da placa de
 // reles). Chamado com o lock do LVGL ja tomado (update_relay_telemetry_display()
@@ -808,25 +1275,47 @@ static void update_tilt_display(float roll_deg, float pitch_deg)
 
     char buf[64];
     snprintf(buf, sizeof(buf), "Inclinacao: Roll %.1f  Pitch %.1f", roll, pitch);
-    lv_label_set_text(s_label_tilt, buf);
+    if (strcmp(lv_label_get_text(s_label_tilt), buf) != 0) {
+        lv_label_set_text(s_label_tilt, buf);
+    }
 
     float roll_clamped = roll < -kTiltRangeDeg ? -kTiltRangeDeg : (roll > kTiltRangeDeg ? kTiltRangeDeg : roll);
     float pitch_clamped = pitch < -kTiltRangeDeg ? -kTiltRangeDeg : (pitch > kTiltRangeDeg ? kTiltRangeDeg : pitch);
-    lv_meter_set_indicator_value(s_meter_roll, s_needle_roll, (int32_t)roll_clamped);
-    lv_meter_set_indicator_value(s_meter_pitch, s_needle_pitch, (int32_t)pitch_clamped);
 
-    snprintf(buf, sizeof(buf), "%.1f graus", roll);
-    lv_label_set_text(s_label_roll_val, buf);
-    snprintf(buf, sizeof(buf), "%.1f graus", pitch);
-    lv_label_set_text(s_label_pitch_val, buf);
-    lv_obj_set_style_text_color(s_label_roll_val, lv_color_white(), 0);
-    lv_obj_set_style_text_color(s_label_pitch_val, lv_color_white(), 0);
+    int16_t roll_angle = (int16_t)(kAttitudeRollSign * roll_clamped * 10);
+    int16_t pitch_angle = (int16_t)(kAttitudePitchSign * pitch_clamped * 10);
+    lv_img_set_angle(s_car_roll, roll_angle);
+    lv_img_set_angle(s_car_pitch, pitch_angle);
+
+    auto set_tilt_value = [](lv_obj_t *label, float value, float caution, float danger) {
+        char text[32];
+        snprintf(text, sizeof(text), "%.1f\xC2\xB0", value);
+        if (lv_obj_get_style_text_font(label, LV_PART_MAIN) != &lv_font_montserrat_28) {
+            lv_obj_set_style_text_font(label, &lv_font_montserrat_28, 0);
+        }
+        if (strcmp(lv_label_get_text(label), text) != 0) {
+            lv_label_set_text(label, text);
+        }
+        float magnitude = fabsf(value);
+        lv_color_t color = lv_color_hex(magnitude > danger ? 0xf44336 :
+                                        magnitude >= caution ? 0xff8000 : 0xffba00);
+        if (lv_obj_get_style_text_color(label, LV_PART_MAIN).full != color.full) {
+            lv_obj_set_style_text_color(label, color, 0);
+        }
+    };
+    set_tilt_value(s_label_roll_val, roll, kTiltRollCautionDeg, kTiltRollDangerDeg);
+    set_tilt_value(s_label_pitch_val, pitch, kTiltPitchCautionDeg, kTiltPitchDangerDeg);
+
+    dashboard_refresh_locked();
 }
 
-// Atualiza o rotulo de status e o medidor de temperatura do motor (tela
-// OBD-II) a partir de uma mensagem MsgType::ObdData recebida do modulo de
-// reles (que fala com o ELM327 via Bluetooth Classico - ver README.md).
-// Chamado de dentro de onMessage(), fora do lock do LVGL (toma o lock aqui).
+// Atualiza o rotulo de status da conexao OBD-II (tela "Diagnostico OBD-II")
+// a partir de uma mensagem MsgType::ObdData recebida do modulo de reles
+// (que fala com o ELM327 via Bluetooth Classico - ver README.md). A
+// temperatura do motor em si NAO tem mais mostrador nesta tela (removido -
+// continua real e visivel nas telas Painel e Info OBD-II, ver
+// dashboard_refresh_locked() e update_obd_info_screen()). Chamado de
+// dentro de onMessage(), fora do lock do LVGL (toma o lock aqui).
 static void update_obd_gauges()
 {
     if (!lvgl_port_lock(50)) {
@@ -839,19 +1328,6 @@ static void update_obd_gauges()
     } else {
         lv_label_set_text(s_label_obd_status, "OBD: desconectado");
         lv_obj_set_style_text_color(s_label_obd_status, lv_palette_main(LV_PALETTE_RED), 0);
-    }
-
-    char buf[32];
-    if (s_obd_data.engine_temp_valid) {
-        int32_t clamped = (int32_t)s_obd_data.engine_temp_c;
-        clamped = clamped < kEngineTempMin ? kEngineTempMin : (clamped > kEngineTempMax ? kEngineTempMax : clamped);
-        lv_meter_set_indicator_value(s_meter_engine, s_needle_engine, clamped);
-        snprintf(buf, sizeof(buf), "%.0f C", s_obd_data.engine_temp_c);
-        lv_label_set_text(s_label_engine_val, buf);
-        lv_obj_set_style_text_color(s_label_engine_val, lv_color_white(), 0);
-    } else {
-        lv_label_set_text(s_label_engine_val, "sem dados");
-        lv_obj_set_style_text_color(s_label_engine_val, lv_palette_main(LV_PALETTE_GREY), 0);
     }
 
     lvgl_port_unlock();
@@ -903,9 +1379,15 @@ static void update_obd_info_screen()
     set_row(s_label_obd_voltage_val, s_obd_data.voltage_valid, buf);
 
     if (s_obd_data.fuel_rate_valid) {
-        snprintf(buf, sizeof(buf), "%.1f L/h", s_obd_data.fuel_rate_lph);
+        float kml = 0.0f;
+        bool kml_valid = compute_instant_fuel_economy_kml(s_obd_data, &kml);
+        if (kml_valid) {
+            snprintf(buf, sizeof(buf), "%.1f km/L", kml);
+        }
+        set_row(s_label_obd_fuel_val, kml_valid, buf);
+    } else {
+        set_row(s_label_obd_fuel_val, false, buf);
     }
-    set_row(s_label_obd_fuel_val, s_obd_data.fuel_rate_valid, buf);
 
     if (s_obd_data.engine_load_valid) {
         snprintf(buf, sizeof(buf), "%u %%", s_obd_data.engine_load_pct);
@@ -944,15 +1426,25 @@ static void update_relay_telemetry_display()
 
         update_tilt_display(s_relay_telemetry.roll_deg, s_relay_telemetry.pitch_deg);
     } else {
-        lv_label_set_text(s_label_relay_tilt_val, "sem sensor");
+        lv_label_set_text(s_label_relay_tilt_val, s_paired ? "sem sensor" : "sem link");
         lv_obj_set_style_text_color(s_label_relay_tilt_val, lv_palette_main(LV_PALETTE_GREY), 0);
 
         s_tilt_raw_valid = false;
-        lv_label_set_text(s_label_tilt, "Inclinacao: sensor nao detectado");
-        lv_label_set_text(s_label_roll_val, "sem sensor");
-        lv_label_set_text(s_label_pitch_val, "sem sensor");
-        lv_obj_set_style_text_color(s_label_roll_val, lv_palette_main(LV_PALETTE_GREY), 0);
-        lv_obj_set_style_text_color(s_label_pitch_val, lv_palette_main(LV_PALETTE_GREY), 0);
+        lv_label_set_text(s_label_tilt, s_paired ? "Inclinacao: sensor nao detectado" : "Inclinacao: sem link");
+        const char *status = s_paired ? "sem sensor" : "sem link";
+        lv_obj_t *labels[] = {s_label_roll_val, s_label_pitch_val};
+        for (lv_obj_t *label : labels) {
+            if (lv_obj_get_style_text_font(label, LV_PART_MAIN) != &lv_font_montserrat_20) {
+                lv_obj_set_style_text_font(label, &lv_font_montserrat_20, 0);
+            }
+            if (strcmp(lv_label_get_text(label), status) != 0) {
+                lv_label_set_text(label, status);
+            }
+            lv_color_t grey = lv_palette_main(LV_PALETTE_GREY);
+            if (lv_obj_get_style_text_color(label, LV_PART_MAIN).full != grey.full) {
+                lv_obj_set_style_text_color(label, grey, 0);
+            }
+        }
     }
 
     if (s_relay_telemetry.water_level_valid) {
@@ -967,6 +1459,8 @@ static void update_relay_telemetry_display()
         lv_label_set_text(s_label_water_level_val, "sem dados");
         lv_obj_set_style_text_color(s_label_water_level_val, lv_palette_main(LV_PALETTE_GREY), 0);
     }
+
+    dashboard_refresh_locked();
 
     lvgl_port_unlock();
 }
@@ -1100,6 +1594,8 @@ static void onMessage(const uint8_t mac[6], const Message &msg, int8_t rssi)
         s_obd_data.connected = msg.payload.obd_data.connected != 0;
         s_obd_data.engine_temp_valid = msg.payload.obd_data.engine_temp_valid != 0;
         s_obd_data.engine_temp_c = msg.payload.obd_data.engine_temp_c;
+        s_obd_data.trans_temp_valid = msg.payload.obd_data.trans_temp_valid != 0;
+        s_obd_data.trans_temp_c = msg.payload.obd_data.trans_temp_c;
         s_obd_data.rpm_valid = msg.payload.obd_data.rpm_valid != 0;
         s_obd_data.rpm = msg.payload.obd_data.rpm;
         s_obd_data.speed_valid = msg.payload.obd_data.speed_valid != 0;
@@ -1117,6 +1613,7 @@ static void onMessage(const uint8_t mac[6], const Message &msg, int8_t rssi)
         s_last_relay_msg_ms = millis();
         update_obd_gauges();
         update_obd_info_screen();
+        update_dashboard_screen();
         break;
 
     case MsgType::DtcData:
@@ -1153,6 +1650,10 @@ void setup()
 
     static esp_lcd_panel_handle_t panel_handle = NULL;
     panel_handle = waveshare_esp32_s3_rgb_lcd_init();
+#if LCD_RGB_DIAGNOSTICS
+    s_diag_panel = panel_handle;
+    Serial.println("[RGB-DIAG] Coleta ate 7 minutos desde o boot. Envie Enter ao observar a falha.");
+#endif
     wavesahre_rgb_lcd_bl_on();
 
     // touch_gt911_init() also initializes the shared I2C bus and the CH422G
@@ -1170,6 +1671,7 @@ void setup()
 
     if (lvgl_port_lock(-1)) {
         create_main_screen();
+        create_dash_screen();
         create_obd_screen();
         create_obd_info_screen();
         create_dtc_screen();
@@ -1213,6 +1715,38 @@ void loop()
 {
     uint32_t now = millis();
 
+#if LCD_RGB_DIAGNOSTICS
+    static bool diag_finished = false;
+    while (Serial.available()) {
+        if (Serial.read() == '\n' && !diag_finished && esp_timer_get_time() < RGB_DIAGNOSTICS_LIMIT_US) {
+            Serial.printf("[RGB-DIAG] MARCA t_ms=%llu\n", (unsigned long long)(esp_timer_get_time() / 1000));
+        }
+    }
+    static uint32_t last_diag_ms = 0;
+    bool diag_time_expired = esp_timer_get_time() >= RGB_DIAGNOSTICS_LIMIT_US;
+    if (!diag_finished && (diag_time_expired || now - last_diag_ms >= RGB_DIAGNOSTICS_INTERVAL_MS)) {
+        last_diag_ms = now;
+        rgb_diagnostics_t diag;
+        esp_err_t err = rgb_diagnostics_take(s_diag_panel, &diag);
+        if (err != ESP_OK) {
+            Serial.printf("[RGB-DIAG] Erro ao ler diagnostico: %s\n", esp_err_to_name(err));
+        } else {
+            Serial.printf("[RGB-DIAG] t_ms=%llu amostras=%lu eof=%lu..%lu esperado=%lu abaixo=%lu acima=%lu "
+                          "ultima_divergencia_ms=%llu realinhamentos=%lu vsync_us=%lu..%lu isr_max_us=%lu\n",
+                          (unsigned long long)(esp_timer_get_time() / 1000), (unsigned long)diag.samples,
+                          (unsigned long)diag.eof_min, (unsigned long)diag.eof_max, (unsigned long)diag.eof_expected,
+                          (unsigned long)diag.eof_below, (unsigned long)diag.eof_above,
+                          (unsigned long long)(diag.last_eof_mismatch_us / 1000),
+                          (unsigned long)diag.bounce_realignments, (unsigned long)diag.vsync_interval_min_us,
+                          (unsigned long)diag.vsync_interval_max_us, (unsigned long)diag.vsync_handler_max_us);
+        }
+        if (diag_time_expired) {
+            diag_finished = true;
+            Serial.println("[RGB-DIAG] Coleta encerrada: limite de 7 minutos desde o boot.");
+        }
+    }
+#endif
+
     if (s_paired && (now - s_last_heartbeat_ms >= HEARTBEAT_INTERVAL_MS)) {
         s_last_heartbeat_ms = now;
         Message hb;
@@ -1228,10 +1762,14 @@ void loop()
         Serial.println("[LCD] Link com o modulo de reles perdido.");
         s_paired = false;
         update_connection_label();
+        s_relay_telemetry.tilt_valid = false;
+        s_relay_telemetry.water_level_valid = false;
+        update_relay_telemetry_display();
         // Sem o rele, tambem nao ha mais dados OBD-II frescos (ele que fala
         // com o ELM327) - evita mostrar valores desatualizados como validos.
         s_obd_data.connected = false;
         s_obd_data.engine_temp_valid = false;
+        s_obd_data.trans_temp_valid = false;
         s_obd_data.rpm_valid = false;
         s_obd_data.speed_valid = false;
         s_obd_data.voltage_valid = false;
@@ -1241,6 +1779,7 @@ void loop()
         s_obd_data.fuel_level_valid = false;
         update_obd_gauges();
         update_obd_info_screen();
+        update_dashboard_screen();
         // Se um pedido de leitura/limpeza de DTC ficou esperando resposta e
         // o link caiu, nao fica "Lendo..." para sempre.
         if (s_dtc_request_in_flight) {

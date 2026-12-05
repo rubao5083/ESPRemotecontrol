@@ -118,12 +118,15 @@ static const bool WATER_LEVEL_ACTIVE_HIGH = false;
 // descoberto e confirmado com o ambiente de diagnostico `obd2_scan_classic`
 // (ver README.md - "OBD-II"). Troque este valor se usar outro adaptador
 // (regrave `-e obd2_scan_classic` e rode "scan" para descobrir o MAC dele).
-static const char *OBD_ELM327_MAC = "00:0D:18:3A:67:89";
+static const char *OBD_ELM327_MAC = "8C:08:79:AF:26:8B";
 
 static const uint32_t OBD_POLL_INTERVAL_MS = 2000; // intervalo entre consultas de PID
 static const uint32_t OBD_RECONNECT_DELAY_MS = 15000; // espera antes de tentar reconectar
 static const uint32_t OBD_SEND_INTERVAL_MS = 2000; // intervalo de envio do MsgType::ObdData
 static const uint32_t OBD_DISABLED_POLL_MS = 500; // intervalo de checagem enquanto desabilitado
+static const char *OBD_FUNCTIONAL_HEADER = "ATSH7DF";
+static const char *OBD_TRANS_HEADER = "ATSH7E2";
+static const char *OBD_TRANS_TEMP_COMMAND = "221940";
 
 // Constantes usadas para ESTIMAR o consumo instantaneo de combustivel a
 // partir do MAF (PID 0110, g/s de ar admitido) - nao existe um PID padrao
@@ -136,6 +139,19 @@ static const uint32_t OBD_DISABLED_POLL_MS = 500; // intervalo de checagem enqua
 // real (lambda) do motor, que o PID 0110 sozinho nao informa.
 static const float OBD_FUEL_AFR = 14.5f;
 static const float OBD_FUEL_DENSITY_G_PER_L = 832.0f;
+
+// PID 012F com tanque cheio em 17/11/2026: 0x5B (91) = 100%. Segundo ponto
+// de calibracao obtido em 02/12/2026 ao reabastecer com o painel do carro
+// indicando RESERVA: entraram 69,625 L ate completar um tanque de 72 L
+// (capacidade do manual), ou seja, restavam so 72 - 69,625 = 2,375 L
+// (~3,3%) nesse instante - bem abaixo dos 34% que a formula antiga (zero
+// assumido em 0x00) calculava. Revertendo a formula antiga, esses 34%
+// correspondiam ao byte bruto 0x1F (31). Interpolando linearmente entre
+// 0x1F->~3,3% e 0x5B->100% da um "zero" em ~0x1D (29), nao em 0x00 - a boia
+// do sensor nao chega ao fundo do tanque. Ainda e calibracao de so 2
+// pontos (falta o meio-tanque); ver tabela.md nota 5.
+static const uint8_t OBD_FUEL_LEVEL_FULL_RAW = 0x5B;
+static const uint8_t OBD_FUEL_LEVEL_EMPTY_RAW = 0x1D;
 
 // ======================= State =============================================
 
@@ -165,6 +181,8 @@ static bool s_obd_enabled = true; // controlado por MsgType::ObdControl (botao n
 static bool s_obd_connected = false;
 static bool s_obd_engine_temp_valid = false;
 static float s_obd_engine_temp_c = 0.0f;
+static bool s_obd_trans_temp_valid = false;
+static float s_obd_trans_temp_c = 0.0f;
 static bool s_obd_rpm_valid = false;
 static uint16_t s_obd_rpm = 0;
 static bool s_obd_speed_valid = false;
@@ -262,6 +280,40 @@ static void tokenizeObdResponse(const std::string &resp, std::vector<std::string
     }
 }
 
+static bool obdSendAtOk(const char *cmd)
+{
+    std::string resp;
+    if (!obdSendCommand(cmd, resp, 1500) || !SerialBT.connected()) {
+        Serial.printf("[OBD] Sem resposta para %s.\n", cmd);
+        return false;
+    }
+    std::vector<std::string> tokens;
+    tokenizeObdResponse(resp, tokens);
+    for (const auto &token : tokens) {
+        if (token == "OK") {
+            return true;
+        }
+    }
+    Serial.printf("[OBD] Comando %s rejeitado: %s\n", cmd, resp.c_str());
+    return false;
+}
+
+static bool parseTransTemp(const std::string &resp, float &temp_c)
+{
+    std::vector<std::string> tokens;
+    tokenizeObdResponse(resp, tokens);
+    for (size_t i = 0; i + 3 < tokens.size(); i++) {
+        const std::string &value = tokens[i + 3];
+        if (tokens[i] == "62" && tokens[i + 1] == "19" && tokens[i + 2] == "40"
+            && value.size() == 2 && isxdigit(static_cast<unsigned char>(value[0]))
+            && isxdigit(static_cast<unsigned char>(value[1]))) {
+            temp_c = static_cast<float>(strtoul(value.c_str(), nullptr, 16)) - 40.0f;
+            return true;
+        }
+    }
+    return false;
+}
+
 // Extrai N bytes de dados de uma resposta Modo 01 (ex.: "41 <PID> <b0> <b1>
 // ...").
 static bool parseObdBytes(const std::string &resp, uint8_t expected_pid, uint8_t *bytes_out, size_t count)
@@ -330,6 +382,7 @@ static void obdSetConnected(bool connected)
     s_obd_connected = connected;
     if (!connected) {
         s_obd_engine_temp_valid = false;
+        s_obd_trans_temp_valid = false;
         s_obd_rpm_valid = false;
         s_obd_speed_valid = false;
         s_obd_voltage_valid = false;
@@ -346,6 +399,14 @@ static void obdSetEngineTemp(bool valid, float temp_c)
     xSemaphoreTake(s_obd_mutex, portMAX_DELAY);
     s_obd_engine_temp_valid = valid;
     s_obd_engine_temp_c = temp_c;
+    xSemaphoreGive(s_obd_mutex);
+}
+
+static void obdSetTransTemp(bool valid, float temp_c)
+{
+    xSemaphoreTake(s_obd_mutex, portMAX_DELAY);
+    s_obd_trans_temp_valid = valid;
+    s_obd_trans_temp_c = temp_c;
     xSemaphoreGive(s_obd_mutex);
 }
 
@@ -424,6 +485,30 @@ static bool obdPollPid(const char *pid_cmd, uint8_t pid, uint8_t *bytes, size_t 
     return true;
 }
 
+static bool obdPollTransTemp()
+{
+    if (!obdSendAtOk(OBD_TRANS_HEADER)) {
+        return false;
+    }
+
+    std::string resp;
+    if (!obdSendCommand(OBD_TRANS_TEMP_COMMAND, resp, 1500) || !SerialBT.connected()) {
+        Serial.println("[OBD] Sem resposta a consulta da temperatura do cambio.");
+        return false;
+    }
+
+    float temp_c = 0.0f;
+    bool valid = parseTransTemp(resp, temp_c);
+    static bool unavailable_reported = false;
+    if (!valid && !unavailable_reported) {
+        Serial.printf("[OBD] Temperatura do cambio indisponivel: %s\n", resp.c_str());
+    }
+    unavailable_reported = !valid;
+    obdSetTransTemp(valid, temp_c);
+
+    return obdSendAtOk(OBD_FUNCTIONAL_HEADER);
+}
+
 // Task dedicada (nao bloqueia loop()/o failsafe do rele) que mantem a
 // conexao Bluetooth Classico com o ELM327 e consulta os PIDs priorizados
 // (ver README.md - mesmo conjunto de dados mostrado pelos HUDs OBD-II
@@ -452,10 +537,16 @@ static void obdTask(void *)
             }
 
             std::string resp;
-            obdSendCommand("ATZ", resp, 3000);   // reset
-            obdSendCommand("ATE0", resp, 1000);  // desliga eco
-            obdSendCommand("ATL0", resp, 1000);  // desliga linefeed extra
-            obdSendCommand("ATSP0", resp, 1000); // protocolo automatico
+            if (!obdSendCommand("ATZ", resp, 3000) || !SerialBT.connected()
+                || !obdSendAtOk("ATE0") || !obdSendAtOk("ATL0")
+                || !obdSendAtOk("ATS1") || !obdSendAtOk("ATH0")
+                || !obdSendAtOk("ATSP0") || !obdSendAtOk(OBD_FUNCTIONAL_HEADER)) {
+                Serial.println("[OBD] Falha ao inicializar o adaptador.");
+                SerialBT.disconnect();
+                obdSetConnected(false);
+                vTaskDelay(pdMS_TO_TICKS(OBD_RECONNECT_DELAY_MS));
+                continue;
+            }
             obdSetConnected(true);
             Serial.println("[OBD] Conectado ao ELM327.");
         }
@@ -492,8 +583,8 @@ static void obdTask(void *)
 
         // Carga do motor (%), MAP - pressao absoluta do coletor (kPa) e
         // nivel do tanque (%) - confirmados suportados no veiculo de teste,
-        // ver tabela.md. Formulas padrao SAE (raw*100/255 para percentuais,
-        // MAP e o valor bruto direto em kPa).
+        // ver tabela.md. O nivel usa as referencias de tanque cheio e vazio
+        // calibradas em OBD_FUEL_LEVEL_FULL_RAW/OBD_FUEL_LEVEL_EMPTY_RAW.
         link_ok = link_ok && obdPollPid("0104", 0x04, b, 1, [](const uint8_t *v) {
             obdSetEngineLoad(v != nullptr, v ? static_cast<uint8_t>((v[0] * 100) / 255) : 0);
         });
@@ -503,8 +594,23 @@ static void obdTask(void *)
         });
 
         link_ok = link_ok && obdPollPid("012F", 0x2F, b, 1, [](const uint8_t *v) {
-            obdSetFuelLevel(v != nullptr, v ? static_cast<uint8_t>((v[0] * 100) / 255) : 0);
+            if (v == nullptr) {
+                obdSetFuelLevel(false, 0);
+                return;
+            }
+            uint8_t pct;
+            if (v[0] <= OBD_FUEL_LEVEL_EMPTY_RAW) {
+                pct = 0;
+            } else if (v[0] >= OBD_FUEL_LEVEL_FULL_RAW) {
+                pct = 100;
+            } else {
+                const uint8_t span = OBD_FUEL_LEVEL_FULL_RAW - OBD_FUEL_LEVEL_EMPTY_RAW;
+                pct = static_cast<uint8_t>(((v[0] - OBD_FUEL_LEVEL_EMPTY_RAW) * 100 + span / 2) / span);
+            }
+            obdSetFuelLevel(true, pct);
         });
+
+        link_ok = link_ok && obdPollTransTemp();
 
         if (!link_ok || !SerialBT.connected()) {
             Serial.println("[OBD] Link com o ELM327 perdido.");
@@ -629,14 +735,16 @@ static void sendStatus()
 static void sendObdData()
 {
     bool connected, engine_temp_valid, rpm_valid, speed_valid, voltage_valid, fuel_rate_valid;
-    bool engine_load_valid, map_valid, fuel_level_valid;
-    float engine_temp_c, voltage_v, fuel_rate_lph;
+    bool engine_load_valid, map_valid, fuel_level_valid, trans_temp_valid;
+    float engine_temp_c, trans_temp_c, voltage_v, fuel_rate_lph;
     uint16_t rpm;
     uint8_t speed_kmh, engine_load_pct, map_kpa, fuel_level_pct;
     xSemaphoreTake(s_obd_mutex, portMAX_DELAY);
     connected = s_obd_connected;
     engine_temp_valid = s_obd_engine_temp_valid;
     engine_temp_c = s_obd_engine_temp_c;
+    trans_temp_valid = s_obd_trans_temp_valid;
+    trans_temp_c = s_obd_trans_temp_c;
     rpm_valid = s_obd_rpm_valid;
     rpm = s_obd_rpm;
     speed_valid = s_obd_speed_valid;
@@ -658,6 +766,8 @@ static void sendObdData()
     msg.payload.obd_data.connected = connected ? 1 : 0;
     msg.payload.obd_data.engine_temp_valid = engine_temp_valid ? 1 : 0;
     msg.payload.obd_data.engine_temp_c = engine_temp_c;
+    msg.payload.obd_data.trans_temp_valid = trans_temp_valid ? 1 : 0;
+    msg.payload.obd_data.trans_temp_c = trans_temp_c;
     msg.payload.obd_data.rpm_valid = rpm_valid ? 1 : 0;
     msg.payload.obd_data.rpm = rpm;
     msg.payload.obd_data.speed_valid = speed_valid ? 1 : 0;

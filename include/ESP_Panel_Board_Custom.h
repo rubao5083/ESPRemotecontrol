@@ -30,7 +30,7 @@
 /* RGB Bus GPIO Configuration */
 #define ESP_PANEL_LCD_RGB_IO_HSYNC  (46)
 #define ESP_PANEL_LCD_RGB_IO_VSYNC  (3)
-#define ESP_PANEL_LCD_RGB_IO_DE     (0)
+#define ESP_PANEL_LCD_RGB_IO_DE     (5)
 #define ESP_PANEL_LCD_RGB_IO_PCLK   (7)
 #define ESP_PANEL_LCD_RGB_IO_DISP   (-1)
 

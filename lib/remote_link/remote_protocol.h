@@ -13,6 +13,7 @@
 namespace remote_link {
 
 constexpr uint8_t kMagic = 0xA5;
+// v6: adiciona temperatura do cambio ao ObdData.
 // v5: adiciona ao StatusReport a inclinacao (roll/pitch) do MPU6050 montado
 // na placa de reles e o estado do sensor de nivel de agua sem contato
 // XKC-Y25-V (reservatorio) - ver lib/imu_mpu6050 e src/relay_main/main.cpp.
@@ -21,7 +22,7 @@ constexpr uint8_t kMagic = 0xA5;
 // codigos de falha (DTCs) - ver CLAUDE.md regra 1 (mudou o layout de
 // Message, incrementa a versao; mensagens de versoes diferentes sao
 // ignoradas em espnow_link.cpp::onDataRecv).
-constexpr uint8_t kProtocolVersion = 5;
+constexpr uint8_t kProtocolVersion = 6;
 // Reduzido de 6 para 4: a placa de reles atual so usa 4 dos seus 6 canais, e
 // a futura placa de maior potencia (ESP32_Relay_30A_X4, ver CLAUDE.md regra 7)
 // tem exatamente 4 reles.
@@ -82,8 +83,8 @@ struct Message {
         // - fuel_level_pct: PID 012F, nivel do tanque de combustivel (%).
         //   Os 3 acima foram confirmados suportados no veiculo de teste -
         //   ver tabela.md.
-        // Nao ha PID padrao Modo 01 para temperatura de cambio (especifico
-        // de cada fabricante) - por isso o protocolo nao carrega esse dado.
+        // - trans_temp_c: temperatura do fluido do cambio, consulta especifica
+        //   GM 221940 ao modulo 7E2, graus Celsius (ver tabela.md).
         struct {
             uint8_t connected;
             uint8_t engine_temp_valid;  float engine_temp_c;
@@ -94,6 +95,7 @@ struct Message {
             uint8_t engine_load_valid;  uint8_t engine_load_pct;
             uint8_t map_valid;          uint8_t map_kpa;
             uint8_t fuel_level_valid;   uint8_t fuel_level_pct;
+            uint8_t trans_temp_valid;   float trans_temp_c;
         } obd_data;
         // connect = 1: tenta conectar/manter conectado no ELM327.
         // connect = 0: desconecta e para de tentar reconectar.

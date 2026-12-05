@@ -63,16 +63,67 @@ transporte em [lib/remote_link/espnow_link.h](./lib/remote_link/espnow_link.h) /
 
 ## Firmware da tela (`src/lcd_main/main.cpp`)
 
+### Diagnóstico de glitches RGB
+
+O ambiente opcional `lcd_display_diag` mantém a temporização e o patch RGB do
+firmware normal e acrescenta medições. Compile e grave na tela; o módulo de
+relés não precisa ser regravado:
+
+```powershell
+platformio run -e lcd_display_diag -t upload
+platformio device monitor -b 115200
+```
+
+Selecione a porta USB da tela com `--upload-port COMx` ou `-p COMx` se houver
+mais de uma. A coleta termina automaticamente sete minutos após o boot,
+inclusive se o monitor não estiver conectado; reiniciar a tela inicia uma
+nova coleta. No monitor, envie Enter ao observar a falha e guarde as linhas
+`[RGB-DIAG]` anteriores e posteriores, junto com a marca. A cada cinco segundos
+o resumo mostra contagens EOF observadas entre VSYNCs (mínimo, máximo e número
+de amostras abaixo/acima do esperado), realinhamentos do bounce buffer,
+intervalos entre VSYNCs e duração máxima do handler. Os tempos `t_ms`,
+`MARCA` e `ultima_divergencia_ms` usam o tempo desde o boot; zero em
+`ultima_divergencia_ms` indica ausência de divergência na janela.
+
+Contagens diferentes do esperado podem refletir a ordem das interrupções e
+não provam perda de dados. A duração do handler não mede a latência entre o
+sinal físico e o início da interrupção. O diagnóstico também adiciona alguma
+carga, inclusive uma verificação de tempo após a coleta, e precisa ser comparado
+com a observação visual; não corrige a falha.
+Ao terminar, regrave o firmware normal: `platformio run -e lcd_display -t upload`.
+
+- O ambiente LCD fixa o pioarduino **55.03.37** (Arduino 3.3.7 / IDF 5.5.2).
+  O componente RGB em [src/lcd_main/rgb_driver/](./src/lcd_main/rgb_driver/)
+  é o fonte original desse IDF, com o patch oficial de
+  [espressif/esp-idf#19070](https://github.com/espressif/esp-idf/issues/19070):
+  zera o contador EOF ao reiniciar o DMA, evitando manter os bounce buffers
+  invertidos após uma interrupção perdida. Ele substitui apenas o componente
+  RGB pré-compilado, sem alterar pacotes globais nem o firmware de relés.
+  A licença Apache-2.0 e os dois headers privados acompanham o fonte.
+  Antes de atualizar o framework do LCD, verificar se a biblioteca nova
+  inclui a correção e remover/revalidar essa cópia; uma guarda de versão
+  impede compilá-la com outro ABI. Detalhes e validação de bancada em
+  [HISTORICO-DEPURACAO.md](./docs/HISTORICO-DEPURACAO.md).
 - Inicializa o painel RGB, backlight, touch GT911 e LVGL (reaproveitando os
   drivers de hardware do projeto IQ50LCD: `rgb_lcd_port`, `lvgl_port`, `touch`,
   `ch422g`, `i2c` — **sem** reaproveitar as telas/estilos do projeto antigo).
-- UI com **quatro telas**, navegadas por gesto de deslizar (swipe) o dedo:
+- UI com **cinco telas**, navegadas por gesto de deslizar (swipe) o dedo:
   - **Tela principal**: 4 botões (`AUX 1`..`AUX 4`) para os canais de relé,
     indicador de conexão com o módulo de relés, e inclinação resumida.
-  - **Tela OBD-II** (deslizar para a esquerda): 4 medidores circulares -
-    inclinação lateral/frontal (dados reais do IMU onboard) e temperatura de
-    motor (dado real via ELM327, ver seção OBD-II abaixo)/câmbio (sem PID
-    padrão - ver Roadmap). Deslizar para a direita volta à tela principal.
+  - **Painel**: o quadro `TEMP. CAMBIO` mostra a temperatura do fluido
+    do câmbio quando disponível. A tensão da bateria do veículo continua na barra de status
+    e na tela de informações OBD-II.
+  - **Tela OBD-II** (deslizar para a esquerda do Painel): 3 medidores circulares -
+    inclinação lateral/frontal (dados do MPU6050 do módulo de relés; fotos
+    do veículo e linha laranja giram sobre fundo e escala fixos) e um
+    placeholder de bússola com veículo fixo e rosa em camada separada.
+    A rosa não representa uma direção real e permanece parada até integrar
+    um magnetômetro externo; o mostrador indica `sem sensor`.
+    Os dados de inclinação chegam normalmente uma vez por segundo. Veja a
+    origem dos assets e os limites dos indicadores em
+    [assets de atitude](./tools/vehicle_attitude_assets/README.md).
+    A temperatura do motor aparece nas telas Painel e Info OBD-II, não aqui.
+    Deslizar para a direita volta ao Painel.
   - **Tela OBD-II - Informações gerais** (deslizar para a esquerda de novo,
     a partir da tela OBD-II): os parâmetros mais comuns em HUDs OBD-II
     comerciais - velocidade, RPM, temperatura do motor, tensão da bateria e
@@ -237,7 +288,7 @@ QMI8658 responder no barramento I2C compartilhado com o touch/expansor
     `kShuntResistanceOhm`, `kMaxExpectedCurrentA`.
 
 - **OBD-II: IMPLEMENTADO (02/11/2026, estendido em mesma data)** - leitura
-  real do carro via um adaptador **ELM327 genérico (Bluetooth Clássico/
+  real do carro via um adaptador **vLinker MC (Bluetooth Clássico/
   SPP)**, cobrindo os parâmetros mais comuns em HUDs OBD-II comerciais:
   velocidade, RPM, temperatura do motor, tensão da bateria e consumo de
   combustível estimado. Arquitetura (decidida e confirmada em bancada com
@@ -259,6 +310,16 @@ QMI8658 responder no barramento I2C compartilhado com o touch/expansor
       (MAP - pressão absoluta do coletor de admissão) e `012F` (nível do
       tanque de combustível), e envia tudo para a tela via ESP-NOW
       (`MsgType::ObdData`).
+    - Temperatura do câmbio: consulta GM `221940` ao endereço CAN `7E2`,
+      resposta `62 19 40 A`, fórmula `A - 40` °C, validada no veículo de
+      teste. O firmware restaura o endereço funcional `7DF` antes das outras
+      consultas; quando indisponível, a tela mostra `--`. Não pressupor
+      compatibilidade com outros veículos. Detalhes em [tabela.md](./tabela.md).
+    - **Nível de combustível provisório:** a leitura `012F` de tanque cheio
+      foi `0x5B` em 17/11/2026. A escala assume `0x00` no vazio e
+      `0x5B` no cheio, mas ainda não foi validada no vazio ou nos níveis
+      intermediários. Use o indicador original do veículo, especialmente
+      para a reserva; detalhes e referência em [tabela.md](./tabela.md).
     - **Consumo de combustível é uma ESTIMATIVA**, calculada a partir do
       MAF (fluxo de ar) com a fórmula clássica usada por scangauges/apps
       tipo Torque: `L/h = (MAF_g/s * 3600) / (AFR * densidade_combustível)`,
@@ -273,15 +334,12 @@ QMI8658 responder no barramento I2C compartilhado com o touch/expansor
       diagnóstico) sem precisar desligar a placa de relés.
     - [lib/remote_link/remote_protocol.h](./lib/remote_link/remote_protocol.h):
       `MsgType::ObdData` estendido com RPM/velocidade/tensão/consumo
-      estimado/carga do motor/MAP/nível de combustível, e os `MsgType::
-      ObdControl`/`MsgType::DtcControl`/`MsgType::DtcData` (`kProtocolVersion`
-      incrementado para 4 - regra 1 do CLAUDE.md; **os dois firmwares
-      precisam estar na mesma versão do protocolo ou param de se
-      enxergar** - foi exatamente isso que aconteceu na primeira tentativa
-      desta sessão: a placa de relés atualizada parou de parear com a
-      tela ainda no firmware antigo).
+      estimado/carga do motor/MAP/nível de combustível/temperatura do câmbio,
+      e os `MsgType::ObdControl`/`MsgType::DtcControl`/`MsgType::DtcData`.
+      O protocolo atual é a versão 6; **os dois firmwares precisam estar na
+      mesma versão ou param de se enxergar**.
     - `src/lcd_main/main.cpp`: recebe `MsgType::ObdData` e atualiza o
-      medidor "Temp. motor" na tela OBD-II, além da 3ª tela ("OBD-II -
+      temperaturas do motor e do câmbio no Painel, além da tela ("OBD-II -
       Informações gerais") com velocidade/RPM/temperatura/tensão/consumo/
       carga do motor/MAP/nível de combustível em texto e o botão Conectar/
       Desconectar.
@@ -296,8 +354,6 @@ QMI8658 responder no barramento I2C compartilhado com o touch/expansor
     variando ao vivo (77°C -> 68°C) no medidor "Temp. motor". Levantamento
     completo de todos os PIDs suportados pelo veículo (com fórmulas e
     unidades) em [tabela.md](./tabela.md).
-  - **Não implementado**: temperatura de câmbio (sem PID Modo 01 padrão -
-    é específico de cada fabricante).
   - **DTCs (códigos de falha): IMPLEMENTADO (03/11/2026)** - leitura sob
     demanda dos códigos armazenados (Modo `03`) e pendentes (Modo `07`), e
     limpeza (Modo `04`), pela 4ª tela ("DTCs - Códigos de falha", botões
